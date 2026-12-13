@@ -28,7 +28,7 @@ local state = {
   enabled = true,
   broadcast_track = true,
   broadcast_lyric = true,
-  broadcast_status = false, -- 默认关闭每秒高频心跳，避免不必要的轮询唤醒；切歌与歌词依然即时推送
+  broadcast_status = true, -- 每秒推送播放进度，OBS 挂件的进度条与歌词同步依赖它；启动时会被已保存的设置覆盖
   current_track = nil,
   current_lyric = nil,
   current_status = {
@@ -162,6 +162,119 @@ local function broadcast(kind, event_type, data)
   end)
 end
 
+--- 向单个客户端发送事件（用于新连接快照）
+local function send_to(client_id, event_type, data)
+  if not state.listening or not client_id or data == nil then
+    return
+  end
+
+  pcall(function()
+    host.websocket_server({
+      id = SERVER_ID,
+      operation = "send",
+      clientId = client_id,
+      data = host.json_encode({
+        kind = "event",
+        type = event_type,
+        data = data,
+      }),
+    })
+  end)
+end
+
+--- 从宿主直接读取当前播放快照，补齐插件启动/晚连接时缺失的缓存
+local function refresh_snapshot()
+  pcall(function()
+    if host.player_track then
+      local track = host.player_track()
+      if type(track) == "table" then
+        local formatted = format_track_payload(track)
+        if formatted then
+          state.current_track = formatted
+        end
+      end
+    end
+
+    if host.player_lyrics then
+      local lyrics = host.player_lyrics()
+      if type(lyrics) == "table" then
+        local payload = format_lyric_payload(lyrics)
+        if payload and #payload.lyric > 0 then
+          state.current_lyric = payload
+        end
+      end
+    end
+
+    if host.player_state then
+      local playback = host.player_state()
+      if type(playback) == "table" then
+        local pos = tonumber(playback.positionMs or playback.position)
+        if pos then
+          state.current_status.position = math.floor(pos)
+        end
+        if playback.state ~= nil then
+          state.current_status.state = playback.state
+        end
+        local dur = tonumber(playback.duration or playback.durationMs)
+        if dur then
+          state.current_status.duration = math.floor(dur)
+        end
+        if playback.volume ~= nil then
+          state.current_status.volume = tonumber(playback.volume)
+        end
+      end
+    end
+  end)
+end
+
+--- 已连接的客户端 id 集合，用于识别新连入的挂件并即时补发快照
+local known_clients = {}
+
+local function sync_new_clients()
+  if not state.listening then
+    return
+  end
+
+  local ok, ids = pcall(function()
+    return host.websocket_server({
+      id = SERVER_ID,
+      operation = "clients",
+    })
+  end)
+  if not ok or type(ids) ~= "table" then
+    return
+  end
+
+  local fresh = {}
+  local alive = {}
+  for _, raw_id in ipairs(ids) do
+    local client_id = tostring(raw_id)
+    alive[client_id] = true
+    if not known_clients[client_id] then
+      table.insert(fresh, client_id)
+    end
+  end
+  known_clients = alive
+
+  if #fresh == 0 then
+    return
+  end
+
+  refresh_snapshot()
+
+  for _, client_id in ipairs(fresh) do
+    if state.broadcast_track and state.current_track then
+      send_to(client_id, "track", state.current_track)
+    end
+    if state.broadcast_lyric and state.current_lyric then
+      send_to(client_id, "lyric", state.current_lyric)
+    end
+    if state.broadcast_status then
+      send_to(client_id, "status", state.current_status)
+    end
+  end
+end
+
 --- 启动 WebSocket 服务端
 local function start_server()
   if state.listening then
@@ -180,6 +293,7 @@ local function start_server()
 
   if ok and res then
     state.listening = true
+    known_clients = {}
     return true
   else
     state.listening = false
@@ -201,6 +315,7 @@ local function stop_server()
   end)
 
   state.listening = false
+  known_clients = {}
   return true
 end
 
@@ -248,15 +363,36 @@ function plugin.call(operation, args)
       end
       return true
     elseif event_type == "status" then
+      -- 优先 precisePosition，歌词切行最多只差一个心跳周期；挂件读的是 position
+      local precise = tonumber(event_data.positionMs or event_data.position or 0) or 0
+      state.current_status.position = math.floor(precise)
       state.current_status.state = event_data.state or state.current_status.state
-      state.current_status.position = math.floor(tonumber(event_data.position or 0) or 0)
-      state.current_status.duration = math.floor(tonumber(event_data.duration or 0) or 0)
+      state.current_status.duration = math.floor(
+        tonumber(event_data.duration or event_data.durationMs or 0) or 0
+      )
       if event_data.volume ~= nil then
         state.current_status.volume = tonumber(event_data.volume)
       end
+
+      -- 插件若在歌曲中途启动，补上漏掉的切歌事件
+      if type(event_data.track) == "table" then
+        local formatted = format_track_payload(event_data.track)
+        if formatted then
+          local changed = not state.current_track or
+            tostring(formatted.id) ~= tostring(state.current_track.id)
+          if changed then
+            state.current_track = formatted
+            if state.broadcast_track then
+              broadcast("event", "track", formatted)
+            end
+          end
+        end
+      end
+
       if state.broadcast_status then
         broadcast("event", "status", state.current_status)
       end
+      sync_new_clients()
       return true
     end
 
@@ -342,35 +478,52 @@ end
 -- 模块加载时尝试注册设置、页面与快捷项
 pcall(function()
   -- 注册精细化设置开关 (Lazer 宿主原生 UI 渲染)
+  -- host.add_setting 会返回持久化的有效值；启动时必须用它回填 Lua 内存状态，
+  -- 否则每次重启都会退回代码默认值（宿主只在用户拨动开关时才发 setting_changed）。
   if host.add_setting then
-    host.add_setting({
+    local value = host.add_setting({
       id = "splayer_ws_enabled",
       title = "启用 OBS / SPlayer WebSocket 广播服务",
       subtitle = "在 ws://127.0.0.1:14558/ws 本地端口监听连接并接收外部控制",
       type = "toggle",
       default = true,
     })
-    host.add_setting({
+    if type(value) == "boolean" then
+      state.enabled = value
+    end
+
+    value = host.add_setting({
       id = "splayer_ws_broadcast_track",
       title = "广播切歌数据 (Track)",
       subtitle = "切歌时向 OBS / 外部挂件推送歌曲标题、歌手与专辑封面",
       type = "toggle",
       default = true,
     })
-    host.add_setting({
+    if type(value) == "boolean" then
+      state.broadcast_track = value
+    end
+
+    value = host.add_setting({
       id = "splayer_ws_broadcast_lyric",
       title = "广播歌词数据 (Lyric)",
       subtitle = "歌曲包含歌词时向外部挂件推送逐行与翻译歌词",
       type = "toggle",
       default = true,
     })
-    host.add_setting({
+    if type(value) == "boolean" then
+      state.broadcast_lyric = value
+    end
+
+    value = host.add_setting({
       id = "splayer_ws_broadcast_status",
       title = "广播高频播放进度心跳 (Status)",
-      subtitle = "每秒向挂件推送播放进度与音量（若仅需歌词与曲名，建议关闭以节省能耗）",
+      subtitle = "每秒向挂件推送播放进度与音量（关闭后 OBS 挂件的进度条与歌词同步会停止）",
       type = "toggle",
-      default = false,
+      default = true,
     })
+    if type(value) == "boolean" then
+      state.broadcast_status = value
+    end
   end
 
   -- 注册原生插件声明与展示面板 (host.add_page)
@@ -411,7 +564,10 @@ pcall(function()
     })
   end
 
-  start_server()
+  refresh_snapshot()
+  if state.enabled then
+    start_server()
+  end
 end)
 
 return plugin
